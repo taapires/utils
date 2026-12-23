@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 struct TestDirectory(PathBuf);
 
@@ -12,8 +15,11 @@ impl TestDirectory {
             .duration_since(UNIX_EPOCH)
             .expect("system clock is after Unix epoch")
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("prao-search-test-{}-{nonce}", std::process::id()));
+        let sequence = TEMP_DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "prao-search-test-{}-{nonce}-{sequence}",
+            std::process::id()
+        ));
         fs::create_dir_all(&path).expect("create test directory");
         Self(path)
     }
@@ -44,11 +50,7 @@ fn scans_input_writes_fix_files_and_csv_report() {
     fs::write(nested.join("other.log"), "other ref-B line\nno match\n")
         .expect("write second input file");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_prao-search"))
-        .current_dir(temp.path())
-        .stdin(Stdio::null())
-        .output()
-        .expect("run prao-search");
+    let output = run_search(temp.path());
 
     assert!(
         output.status.success(),
@@ -58,19 +60,23 @@ fn scans_input_writes_fix_files_and_csv_report() {
     assert!(output.stdout.is_empty());
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let version_line = format!("prao-search v{}", env!("CARGO_PKG_VERSION"));
+    let version_line = format!("prao-search  v{}", env!("CARGO_PKG_VERSION"));
     assert!(stderr.contains(&version_line));
     assert!(stderr.contains("Search complete in "));
-    assert!(stderr.contains("Files scanned: 2"));
-    assert!(stderr.contains("FIX files created: 2"));
-    assert!(stderr.contains("Matching lines: 3"));
-    assert!(stderr.contains("Reference hits: 4"));
-    assert!(!stderr.contains("Press Enter to close"));
+    assert_eq!(summary_value(&stderr, "Files scanned"), Some("2"));
+    assert_eq!(summary_value(&stderr, "FIX files created"), Some("2"));
+    assert_eq!(summary_value(&stderr, "Matching lines"), Some("3"));
+    assert_eq!(summary_value(&stderr, "Reference hits"), Some("4"));
+    assert!(!stderr.contains("Press Enter to exit"));
 
     let report_path = stderr
         .lines()
-        .find_map(|line| line.strip_prefix("Report: "))
-        .map(PathBuf::from)
+        .find_map(|line| line.trim_start().strip_prefix("Report "))
+        .map(|name| {
+            fs::canonicalize(temp.path())
+                .expect("canonicalize test directory")
+                .join(name.trim())
+        })
         .expect("report path is shown");
     let expected_report_parent =
         fs::canonicalize(temp.path()).expect("canonicalize test directory");
@@ -95,6 +101,10 @@ fn scans_input_writes_fix_files_and_csv_report() {
         .map(|record| record.expect("read CSV record"))
         .collect::<Vec<_>>();
     assert_eq!(records.len(), 4);
+    assert!(records.iter().all(|record| {
+        let line = record.get(2).expect("line field");
+        !line.contains('\r') && !line.contains('\n')
+    }));
 
     let mut hits_by_reference = HashMap::new();
     for record in &records {
@@ -115,6 +125,60 @@ fn scans_input_writes_fix_files_and_csv_report() {
         fs::read_to_string(second_fix).expect("read second FIX file"),
         "other ref-B line\n"
     );
+}
+
+#[test]
+fn reports_when_refs_file_is_missing() {
+    let temp = TestDirectory::new();
+    fs::create_dir(temp.path().join("input")).expect("create input directory");
+
+    let output = run_search(temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("Required file 'refs.txt' was not found"));
+    assert!(stderr.contains("Place refs.txt in the folder from which you run prao-search.exe"));
+}
+
+#[test]
+fn reports_when_input_folder_is_missing() {
+    let temp = TestDirectory::new();
+    fs::write(temp.path().join("refs.txt"), "ref-A\n").expect("write references");
+
+    let output = run_search(temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("Required folder 'input' was not found"));
+    assert!(stderr.contains("Create an 'input' folder next to refs.txt"));
+}
+
+#[test]
+fn reports_when_input_folder_has_no_files() {
+    let temp = TestDirectory::new();
+    fs::write(temp.path().join("refs.txt"), "ref-A\n").expect("write references");
+    fs::create_dir(temp.path().join("input")).expect("create input directory");
+
+    let output = run_search(temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains("No files were found in"));
+    assert!(stderr.contains("Add text files to the input folder (subfolders are searched too)"));
+}
+
+fn run_search(working_dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_prao-search"))
+        .current_dir(working_dir)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run prao-search")
+}
+
+fn summary_value<'a>(output: &'a str, label: &str) -> Option<&'a str> {
+    output
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix(label).map(str::trim))
 }
 
 fn assert_timestamp_filename(path: &Path) {

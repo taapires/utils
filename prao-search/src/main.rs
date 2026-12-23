@@ -13,11 +13,12 @@ fn main() {
     let result = run();
 
     if let Err(err) = &result {
-        eprintln!("\nError: {err}");
+        let style = TerminalStyle::new();
+        eprintln!("\n{} {err}", style.error("✗ Error:"));
     }
 
     if wait_for_enter {
-        eprintln!("\nPress Enter to close...");
+        eprintln!("\nPress Enter to exit...");
         let mut input = String::new();
         let _ = io::stdin().lock().read_line(&mut input);
     }
@@ -29,17 +30,138 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
-    eprintln!("prao-search v{}", env!("CARGO_PKG_VERSION"));
+    let style = TerminalStyle::new();
+    eprintln!(
+        "{}  {}\n",
+        style.brand("prao-search"),
+        style.muted(concat!("v", env!("CARGO_PKG_VERSION")))
+    );
 
     let working_dir = env::current_dir()?;
     let references_path = working_dir.join("refs.txt");
-    let input_dir = fs::canonicalize(working_dir.join("input"))?;
+    match fs::metadata(&references_path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "'refs.txt' exists but is not a file: {}. Replace it with a text file containing one reference per line.",
+                    references_path.display()
+                ),
+            )
+            .into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Required file 'refs.txt' was not found in the working folder: {}. Place refs.txt in the folder from which you run prao-search.exe.",
+                    working_dir.display()
+                ),
+            )
+            .into());
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "Could not access 'refs.txt' at {}: {error}",
+                    references_path.display()
+                ),
+            )
+            .into());
+        }
+    }
+
+    let references = load_references(&references_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "Could not read references from {}: {error}",
+                references_path.display()
+            ),
+        )
+    })?;
+    if references.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "No references were found in {}. Add at least one reference on its own line.",
+                references_path.display()
+            ),
+        )
+        .into());
+    }
+
+    let input_path = working_dir.join("input");
+    match fs::metadata(&input_path) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "The input path exists but is not a folder: {}. Create a folder named 'input' next to refs.txt.",
+                    input_path.display()
+                ),
+            )
+            .into());
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Required folder 'input' was not found: {}. Create an 'input' folder next to refs.txt and place the text files to search inside it.",
+                    input_path.display()
+                ),
+            )
+            .into());
+        }
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "Could not access input folder {}: {error}",
+                    input_path.display()
+                ),
+            )
+            .into());
+        }
+    }
+    let input_dir = fs::canonicalize(&input_path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "Could not access input folder {}: {error}",
+                input_path.display()
+            ),
+        )
+    })?;
     let output_dir = working_dir.join("output");
 
-    let references = load_references(&references_path)?;
-    if references.is_empty() {
-        return Err("refs.txt contains no non-empty references".into());
-    }
+    let mut entries = WalkDir::new(&input_dir).follow_links(false).into_iter();
+    let first_file = loop {
+        match entries.next() {
+            Some(Ok(entry)) if entry.file_type().is_file() => break entry,
+            Some(Ok(_)) => continue,
+            Some(Err(error)) => {
+                return Err(io::Error::other(format!(
+                    "Could not inspect input folder {}: {error}",
+                    input_dir.display()
+                ))
+                .into());
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "No files were found in {}. Add text files to the input folder (subfolders are searched too).",
+                        input_dir.display()
+                    ),
+                )
+                .into());
+            }
+        }
+    };
 
     let patterns: Vec<&[u8]> = references.iter().map(|s| s.as_bytes()).collect();
     let matcher = AhoCorasickBuilder::new()
@@ -53,15 +175,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .from_writer(BufWriter::new(report_file));
     report.write_record(["reference", "file", "line", "line_number"])?;
 
-    eprintln!("References loaded: {}", references.len());
-    eprintln!("Searching: {}", input_dir.display());
-    eprintln!("Report: {}", report_path.display());
-    eprintln!("FIX output: {}", output_dir.display());
+    eprintln!(
+        "  {} {}  ·  {} reference{} loaded",
+        style.accent("Searching"),
+        style.path("input/"),
+        references.len(),
+        if references.len() == 1 { "" } else { "s" }
+    );
 
     let mut stats = SearchStats::default();
     let mut progress = ProgressReporter::new();
-    for entry in WalkDir::new(&input_dir).follow_links(false) {
-        let entry = entry?;
+    for entry in std::iter::once(Ok(first_file)).chain(entries) {
+        let entry = entry.map_err(|error| {
+            io::Error::other(format!(
+                "Could not inspect input folder {}: {error}",
+                input_dir.display()
+            ))
+        })?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -75,7 +205,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             path,
             &input_dir,
             &output_dir,
-            stats.files_scanned,
             &matcher,
             &references,
             &mut progress,
@@ -93,7 +222,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     report.flush()?;
     progress.finish_line()?;
-    print_summary(&stats, started.elapsed(), &report_path, &output_dir);
+    print_summary(&stats, started.elapsed(), &report_path);
     Ok(())
 }
 
@@ -119,7 +248,6 @@ fn scan_file(
     path: &Path,
     input_dir: &Path,
     output_dir: &Path,
-    files_completed: u64,
     matcher: &aho_corasick::AhoCorasick,
     references: &[String],
     progress: &mut ProgressReporter,
@@ -133,14 +261,7 @@ fn scan_file(
     let mut fix: Option<BufWriter<File>> = None;
     let mut stats = FileStats::default();
 
-    progress.update(
-        files_completed,
-        path,
-        input_dir,
-        file_size,
-        &stats,
-        files_completed == 0,
-    )?;
+    progress.update(path, input_dir, file_size, &stats, true)?;
 
     loop {
         line.clear();
@@ -156,7 +277,7 @@ fn scan_file(
             .map(|found| found.pattern().as_usize())
             .collect();
         if matched.is_empty() {
-            progress.update(files_completed, path, input_dir, file_size, &stats, false)?;
+            progress.update(path, input_dir, file_size, &stats, false)?;
             continue;
         }
         matched.sort_unstable();
@@ -171,7 +292,11 @@ fn scan_file(
         fix.as_mut().expect("FIX criado acima").write_all(&line)?;
 
         let file_name = path.to_string_lossy();
-        let line_text = String::from_utf8_lossy(&line);
+        let line_without_lf = line.strip_suffix(b"\n").unwrap_or(&line);
+        let line_for_report = line_without_lf
+            .strip_suffix(b"\r")
+            .unwrap_or(line_without_lf);
+        let line_text = String::from_utf8_lossy(line_for_report);
         let line_number_text = line_number.to_string();
         for pattern_id in matched {
             report.write_record([
@@ -182,13 +307,13 @@ fn scan_file(
             ])?;
         }
 
-        progress.update(files_completed, path, input_dir, file_size, &stats, false)?;
+        progress.update(path, input_dir, file_size, &stats, false)?;
     }
 
     if let Some(mut output) = fix {
         output.flush()?;
     }
-    progress.update(files_completed, path, input_dir, file_size, &stats, true)?;
+    progress.update(path, input_dir, file_size, &stats, true)?;
     Ok(stats)
 }
 
@@ -214,6 +339,7 @@ struct ProgressReporter {
     enabled: bool,
     last_update: Instant,
     active_line: bool,
+    style: TerminalStyle,
 }
 
 impl ProgressReporter {
@@ -222,12 +348,12 @@ impl ProgressReporter {
             enabled: io::stderr().is_terminal(),
             last_update: Instant::now(),
             active_line: false,
+            style: TerminalStyle::new(),
         }
     }
 
     fn update(
         &mut self,
-        files_completed: u64,
         path: &Path,
         input_dir: &Path,
         file_size: u64,
@@ -244,12 +370,16 @@ impl ProgressReporter {
             ((stats.bytes_scanned as f64 / file_size as f64) * 100.0).clamp(0.0, 100.0) as u64
         };
         let relative_path = path.strip_prefix(input_dir).unwrap_or(path);
+        let bar_width = 20;
+        let filled = (percent as usize * bar_width / 100).min(bar_width);
+        let bar = format!("{}{}", "━".repeat(filled), "·".repeat(bar_width - filled));
         let message = format!(
-            "[{files_completed} files done] {percent:>3}% | {} / {} | {} lines | {} matching | {}",
+            "  {} {:>3}% {}  {} / {}  ·  {}",
+            self.style.accent("Searching"),
+            percent,
+            self.style.accent(&bar),
             format_bytes(stats.bytes_scanned),
             format_bytes(file_size),
-            stats.lines_scanned,
-            stats.matching_lines,
             relative_path.display(),
         );
 
@@ -270,16 +400,32 @@ impl ProgressReporter {
     }
 }
 
-fn print_summary(stats: &SearchStats, elapsed: Duration, report_path: &Path, output_dir: &Path) {
-    eprintln!("Search complete in {}", format_duration(elapsed));
-    eprintln!("Files scanned: {}", stats.files_scanned);
-    eprintln!("FIX files created: {}", stats.files_with_matches);
-    eprintln!("Data scanned: {}", format_bytes(stats.bytes_scanned));
-    eprintln!("Lines scanned: {}", stats.lines_scanned);
-    eprintln!("Matching lines: {}", stats.matching_lines);
-    eprintln!("Reference hits: {}", stats.reference_hits);
-    eprintln!("CSV report: {}", report_path.display());
-    eprintln!("FIX files: {}", output_dir.display());
+fn print_summary(stats: &SearchStats, elapsed: Duration, report_path: &Path) {
+    let style = TerminalStyle::new();
+    eprintln!(
+        "\n  {} Search complete in {}\n",
+        style.success("✓"),
+        style.strong(&format_duration(elapsed))
+    );
+    eprintln!("  {:<20} {}", "Files scanned", stats.files_scanned);
+    eprintln!(
+        "  {:<20} {}",
+        "Data scanned",
+        format_bytes(stats.bytes_scanned)
+    );
+    eprintln!("  {:<20} {}", "Lines scanned", stats.lines_scanned);
+    eprintln!("  {:<20} {}", "Matching lines", stats.matching_lines);
+    eprintln!("  {:<20} {}", "Reference hits", stats.reference_hits);
+    eprintln!("  {:<20} {}", "FIX files created", stats.files_with_matches);
+    eprintln!(
+        "\n  {} {}\n  {} output/",
+        style.muted("Report"),
+        report_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy(),
+        style.muted("Output")
+    );
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -299,12 +445,66 @@ fn format_bytes(bytes: u64) -> String {
 
 fn format_duration(duration: Duration) -> String {
     let seconds = duration.as_secs();
-    format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        (seconds / 60) % 60,
-        seconds % 60
-    )
+    if seconds < 60 {
+        format!("{:.1}s", duration.as_secs_f64())
+    } else if seconds < 3600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!(
+            "{}h {:02}m {:02}s",
+            seconds / 3600,
+            (seconds / 60) % 60,
+            seconds % 60
+        )
+    }
+}
+
+struct TerminalStyle {
+    color: bool,
+}
+
+impl TerminalStyle {
+    fn new() -> Self {
+        Self {
+            color: io::stderr().is_terminal() && env::var_os("NO_COLOR").is_none(),
+        }
+    }
+
+    fn paint(&self, value: &str, code: &str) -> String {
+        if self.color {
+            format!("\x1b[{code}m{value}\x1b[0m")
+        } else {
+            value.to_owned()
+        }
+    }
+
+    fn brand(&self, value: &str) -> String {
+        self.paint(value, "1;36")
+    }
+
+    fn accent(&self, value: &str) -> String {
+        self.paint(value, "36")
+    }
+
+    fn muted(&self, value: &str) -> String {
+        self.paint(value, "2")
+    }
+
+    fn path(&self, value: &str) -> String {
+        self.paint(value, "1")
+    }
+
+    fn strong(&self, value: &str) -> String {
+        self.paint(value, "1")
+    }
+
+    fn success(&self, value: &str) -> String {
+        self.paint(value, "32")
+    }
+
+    fn error(&self, value: &str) -> String {
+        self.paint(value, "1;31")
+    }
 }
 
 fn fix_path_for(original: &Path, output_dir: &Path) -> io::Result<PathBuf> {
