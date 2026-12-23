@@ -20,7 +20,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let input_dir = fs::canonicalize(working_dir.join("input"))?;
     let output_dir = working_dir.join("output");
 
-    let references = load_references(references_path)?;
+    let references = load_references(&references_path)?;
     if references.is_empty() {
         return Err("refs.txt contains no non-empty references".into());
     }
