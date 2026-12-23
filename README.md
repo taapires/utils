@@ -1,5 +1,5 @@
-# Utilitários
+# Utilities
 
-Este repositório reúne utilitários independentes, cada um na sua própria pasta.
+This repository contains independent utilities, each in its own directory.
 
-- [prao-search](prao-search/README.md): procura referências em ficheiros dentro de `input` e cria linhas encontradas em `output`.
+- [prao-search](prao-search/README.md): searches files under `input` for references and writes matching lines to `output`.

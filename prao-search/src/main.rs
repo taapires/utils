@@ -9,7 +9,7 @@ use walkdir::WalkDir;
 
 fn main() {
     if let Err(err) = run() {
-        eprintln!("Erro: {err}");
+        eprintln!("Error: {err}");
         std::process::exit(1);
     }
 }
@@ -22,7 +22,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let references = load_references(references_path)?;
     if references.is_empty() {
-        return Err("o ficheiro de referências não contém referências não vazias".into());
+        return Err("refs.txt contains no non-empty references".into());
     }
 
     let patterns: Vec<&[u8]> = references.iter().map(|s| s.as_bytes()).collect();
@@ -35,7 +35,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut report = csv::WriterBuilder::new()
         .delimiter(b';')
         .from_writer(BufWriter::new(report_file));
-    report.write_record(["referencia", "ficheiro", "linha", "numero_linha"])?;
+    report.write_record(["reference", "file", "line", "line_number"])?;
 
     for entry in WalkDir::new(input_dir).follow_links(false) {
         let entry = entry?;
@@ -130,7 +130,7 @@ fn scan_file(
 
 fn fix_path_for(original: &Path, output_dir: &Path) -> io::Result<PathBuf> {
     let name = original.file_name().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "nome de ficheiro inválido")
+        io::Error::new(io::ErrorKind::InvalidInput, "invalid file name")
     })?;
     let mut result = name.to_os_string();
     result.push(".FIX");

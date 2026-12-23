@@ -1,27 +1,27 @@
 # prao-search
 
-Procura referências como substrings em ficheiros de texto, percorrendo cada ficheiro linha a linha. Para cada linha com correspondências, escreve a linha uma vez no ficheiro `<nome-original>.FIX` e cria um registo CSV por referência encontrada.
+Searches text files line by line for references that occur as substrings. For each matching line, it writes the line once to the corresponding `<original-name>.FIX` file and adds one CSV record for each reference found.
 
-## Utilização
+## Usage
 
 ```sh
 cargo run --release
 ```
 
-Na pasta de onde o programa é executado têm de existir `refs.txt` e a pasta `input`. O programa procura todos os ficheiros dentro de `input`, incluindo subpastas. O relatório CSV é criado automaticamente na pasta de execução, com o nome `prao-search-YYYYMMDD_HH-mm-ss.csv`; usa `;` como separador e contém as colunas `referencia`, `ficheiro`, `linha` e `numero_linha`. Os ficheiros `.FIX` são criados na pasta `output`. Cada um mantém o nome do original com `.FIX` acrescentado e inclui as linhas correspondentes, mantendo o conteúdo original.
+The working directory must contain `refs.txt` and an `input` directory. The program searches all files under `input`, including files in subdirectories. It creates a CSV report in the working directory named `prao-search-YYYYMMDD_HH-mm-ss.csv`. The report uses `;` as the delimiter and has the columns `reference`, `file`, `line`, and `line_number`. Matching `.FIX` files are created in the `output` directory. Each keeps the original filename with `.FIX` appended and preserves the matching line contents.
 
-A pesquisa distingue maiúsculas de minúsculas. As referências são lidas como UTF-8, uma por linha; linhas vazias são ignoradas e referências repetidas são consolidadas.
+Searches are case-sensitive. References are read as UTF-8, one per line. Empty lines are ignored, and duplicate references are consolidated.
 
 ## Windows 11
 
-Depois de descarregar e extrair `prao-search-windows-x64.zip`, coloca `refs.txt` e a pasta `input` junto de `prao-search.exe`. Abre o PowerShell nessa pasta e executa:
+After downloading and extracting `prao-search-windows-x64.zip`, place `refs.txt` and the `input` directory next to `prao-search.exe`. Open PowerShell in that directory and run:
 
 ```powershell
 .\prao-search.exe
 ```
 
-Os ficheiros `.FIX` ficam em `output`; o relatório CSV é criado na pasta atual. O nome usa hífen em `HH-mm-ss`, porque o Windows não permite dois-pontos (`:`) em nomes de ficheiro.
+The `.FIX` files are written to `output`; the CSV report is created in the current directory. The timestamp uses hyphens in `HH-mm-ss` because Windows does not allow colons (`:`) in filenames.
 
-## Gerar o executável no GitHub
+## Build the Windows executable on GitHub
 
-A Action em `.github/workflows/windows-build.yml` compila o executável para Windows x64. No GitHub, abre **Actions → Build Windows executable → Run workflow**. No fim, descarrega `prao-search-windows-x64` na secção **Artifacts** da execução. Também compila automaticamente quando é enviada uma tag cujo nome começa por `v`.
+The GitHub Action in `.github/workflows/windows-build.yml` builds the Windows x64 executable. On GitHub, open **Actions → Build Windows executable → Run workflow**. When the run finishes, download `prao-search-windows-x64` from the run's **Artifacts** section. The action also runs automatically when a tag starting with `v` is pushed.
