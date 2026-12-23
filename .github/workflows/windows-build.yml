@@ -22,13 +22,14 @@ jobs:
 
       - name: Build release executable
         run: cargo build --release
+        working-directory: prao-search
 
       - name: Package executable
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/prao-search.exe dist/
-          Copy-Item README.md dist/
+          Copy-Item prao-search/target/release/prao-search.exe dist/
+          Copy-Item prao-search/README.md dist/
           Compress-Archive -Path dist/* -DestinationPath prao-search-windows-x64.zip -Force
 
       - name: Upload Windows build
