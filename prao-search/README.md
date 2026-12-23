@@ -22,6 +22,6 @@ After downloading and extracting `prao-search-windows-x64.zip`, place `refs.txt`
 
 The `.FIX` files are written to `output`; the CSV report is created in the current directory. The timestamp uses hyphens in `HH-mm-ss` because Windows does not allow colons (`:`) in filenames.
 
-## Build the Windows executable on GitHub
+## Download a Windows release
 
-The GitHub Action in `.github/workflows/windows-build.yml` builds the Windows x64 executable. On GitHub, open **Actions → Build Windows executable → Run workflow**. When the run finishes, download `prao-search-windows-x64` from the run's **Artifacts** section. The action also runs automatically when a tag starting with `v` is pushed.
+Push a version tag starting with `v` (for example, `v1.0.0`) to trigger the GitHub Action. It builds the Windows x64 executable, creates a published GitHub Release with generated notes, and attaches `prao-search-windows-x64.zip`. Users can download the ZIP from the repository's **Releases** page. Running the workflow manually builds an artifact for review but does not publish a release.
