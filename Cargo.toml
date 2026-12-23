@@ -1,0 +1,10 @@
+[package]
+name = "prao-search"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+aho-corasick = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+csv = "1"
+walkdir = "2"
