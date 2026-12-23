@@ -205,6 +205,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             path,
             &input_dir,
             &output_dir,
+            &stats,
             &matcher,
             &references,
             &mut progress,
@@ -248,6 +249,7 @@ fn scan_file(
     path: &Path,
     input_dir: &Path,
     output_dir: &Path,
+    completed: &SearchStats,
     matcher: &aho_corasick::AhoCorasick,
     references: &[String],
     progress: &mut ProgressReporter,
@@ -261,7 +263,7 @@ fn scan_file(
     let mut fix: Option<BufWriter<File>> = None;
     let mut stats = FileStats::default();
 
-    progress.update(path, input_dir, file_size, &stats, true)?;
+    progress.update(path, input_dir, file_size, &stats, completed, false, true)?;
 
     loop {
         line.clear();
@@ -277,7 +279,7 @@ fn scan_file(
             .map(|found| found.pattern().as_usize())
             .collect();
         if matched.is_empty() {
-            progress.update(path, input_dir, file_size, &stats, false)?;
+            progress.update(path, input_dir, file_size, &stats, completed, false, false)?;
             continue;
         }
         matched.sort_unstable();
@@ -307,13 +309,13 @@ fn scan_file(
             ])?;
         }
 
-        progress.update(path, input_dir, file_size, &stats, false)?;
+        progress.update(path, input_dir, file_size, &stats, completed, false, false)?;
     }
 
     if let Some(mut output) = fix {
         output.flush()?;
     }
-    progress.update(path, input_dir, file_size, &stats, true)?;
+    progress.update(path, input_dir, file_size, &stats, completed, true, true)?;
     Ok(stats)
 }
 
@@ -358,6 +360,8 @@ impl ProgressReporter {
         input_dir: &Path,
         file_size: u64,
         stats: &FileStats,
+        completed: &SearchStats,
+        file_complete: bool,
         force: bool,
     ) -> io::Result<()> {
         if !self.enabled || (!force && self.last_update.elapsed() < Duration::from_secs(1)) {
@@ -373,14 +377,35 @@ impl ProgressReporter {
         let bar_width = 20;
         let filled = (percent as usize * bar_width / 100).min(bar_width);
         let bar = format!("{}{}", "━".repeat(filled), "·".repeat(bar_width - filled));
+        let files_done = completed.files_scanned + u64::from(file_complete);
+        let bytes_done = completed.bytes_scanned
+            + if file_complete {
+                stats.bytes_scanned
+            } else {
+                0
+            };
+        let lines_done = completed.lines_scanned
+            + if file_complete {
+                stats.lines_scanned
+            } else {
+                0
+            };
+        let hits_done = completed.reference_hits
+            + if file_complete {
+                stats.reference_hits
+            } else {
+                0
+            };
         let message = format!(
-            "  {} {:>3}% {}  {} / {}  ·  {}",
-            self.style.accent("Searching"),
+            "  {} file{} done · {} · {} lines · {} hits  │  {} {:>3}% {}",
+            files_done,
+            if files_done == 1 { "" } else { "s" },
+            format_bytes(bytes_done),
+            lines_done,
+            hits_done,
+            relative_path.display(),
             percent,
             self.style.accent(&bar),
-            format_bytes(stats.bytes_scanned),
-            format_bytes(file_size),
-            relative_path.display(),
         );
 
         let mut stderr = io::stderr().lock();
