@@ -128,6 +128,140 @@ fn scans_input_writes_fix_files_and_csv_report() {
 }
 
 #[test]
+fn ignores_the_byte_order_mark_on_the_first_reference() {
+    let temp = TestDirectory::new();
+    let input = temp.path().join("input");
+    fs::create_dir_all(&input).expect("create input directory");
+    fs::write(temp.path().join("refs.txt"), "\u{feff}ref-A\nplain-ref\n")
+        .expect("write references with BOM");
+    fs::write(input.join("data.txt"), "has ref-A here\nhas plain-ref here\n")
+        .expect("write input file");
+
+    let output = run_search(temp.path());
+    assert!(
+        output.status.success(),
+        "process failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let records = report_records(&output, &temp);
+    let found: Vec<&str> = records
+        .iter()
+        .map(|record| record.get(0).expect("reference field"))
+        .collect();
+    assert!(found.contains(&"ref-A"), "BOM'd reference must match");
+    assert!(found.contains(&"plain-ref"));
+}
+
+#[test]
+fn skips_binary_files() {
+    let temp = TestDirectory::new();
+    let input = temp.path().join("input");
+    fs::create_dir_all(&input).expect("create input directory");
+    fs::write(temp.path().join("refs.txt"), "ref-A\n").expect("write references");
+    fs::write(
+        input.join("image.png"),
+        [0x89u8, 0x50, 0x4e, 0x47, 0x00, 0x00, 0x01, 0x01, b'r', b'e', b'f', b'-', b'A', 0xff],
+    )
+    .expect("write binary input");
+    fs::write(input.join("notes.txt"), "text ref-A\n").expect("write text input");
+
+    let output = run_search(temp.path());
+    assert!(
+        output.status.success(),
+        "process failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(summary_value(&stderr, "Files scanned"), Some("1"));
+    assert_eq!(summary_value(&stderr, "FIX files created"), Some("1"));
+    assert!(!temp.path().join("output").join("image.png.FIX").exists());
+
+    let records = report_records(&output, &temp);
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].get(1), Some("notes.txt"));
+}
+
+// Making a file unreadable needs Unix permissions, so this only runs there.
+// `leaves_no_report_behind_when_a_run_fails` covers the cleanup on every
+// platform by making the output folder impossible to create.
+#[cfg(unix)]
+#[test]
+fn names_the_file_when_it_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestDirectory::new();
+    let input = temp.path().join("input");
+    fs::create_dir_all(&input).expect("create input directory");
+    fs::write(temp.path().join("refs.txt"), "ref-A\n").expect("write references");
+    let locked = input.join("locked.txt");
+    fs::write(&locked, "ref-A\n").expect("write input file");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000))
+        .expect("make input file unreadable");
+
+    let output = run_search(temp.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o644))
+        .expect("restore permissions");
+
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("Could not read") && stderr.contains("locked.txt"),
+        "error should name the file it could not read: {stderr}"
+    );
+    assert!(left_over_reports(&temp).is_empty());
+}
+
+#[test]
+fn leaves_no_report_behind_when_a_run_fails() {
+    let temp = TestDirectory::new();
+    let input = temp.path().join("input");
+    fs::create_dir_all(&input).expect("create input directory");
+    fs::write(temp.path().join("refs.txt"), "ref-A\n").expect("write references");
+    fs::write(input.join("data.txt"), "ref-A\n").expect("write input file");
+    // A file where the output folder must go makes that step fail everywhere.
+    fs::write(temp.path().join("output"), "not a folder\n").expect("block output folder");
+
+    let output = run_search(temp.path());
+
+    assert_eq!(output.status.code(), Some(1));
+    let left_over = left_over_reports(&temp);
+    assert!(
+        left_over.is_empty(),
+        "a failed run should leave no report behind, found {left_over:?}"
+    );
+}
+
+fn left_over_reports(temp: &TestDirectory) -> Vec<String> {
+    fs::read_dir(temp.path())
+        .expect("read working directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("prao-search-"))
+        .collect()
+}
+
+fn report_records(output: &Output, temp: &TestDirectory) -> Vec<csv::StringRecord> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let name = stderr
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("Report "))
+        .map(str::trim)
+        .expect("report path is shown");
+    let path = fs::canonicalize(temp.path())
+        .expect("canonicalize test directory")
+        .join(name);
+    csv::ReaderBuilder::new()
+        .delimiter(b';')
+        .from_path(&path)
+        .expect("open CSV report")
+        .records()
+        .map(|record| record.expect("read CSV record"))
+        .collect()
+}
+
+#[test]
 fn reports_when_refs_file_is_missing() {
     let temp = TestDirectory::new();
     fs::create_dir(temp.path().join("input")).expect("create input directory");

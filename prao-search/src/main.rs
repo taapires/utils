@@ -3,7 +3,7 @@ use chrono::Local;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -15,6 +15,15 @@ fn main() {
     let result = run();
 
     if let Err(err) = &result {
+        // A failed run must not leave a report behind that looks like a valid
+        // empty result.
+        if let Some(report_path) = result
+            .as_ref()
+            .err()
+            .and_then(|error| partial_report_path(error.as_ref()))
+        {
+            let _ = fs::remove_file(report_path);
+        }
         let style = TerminalStyle::new();
         eprintln!("\n{} {err}", style.error("✗ Error:"));
     }
@@ -28,6 +37,47 @@ fn main() {
     if result.is_err() {
         std::process::exit(1);
     }
+}
+
+/// Recovers the report path from an error raised after the report was created,
+/// so `main` can delete the partial file.
+fn partial_report_path<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Path> {
+    error
+        .downcast_ref::<PartialReport>()
+        .map(|partial| partial.report_path.as_path())
+}
+
+/// Wraps an error raised once the report file exists, so the caller can clean it up.
+#[derive(Debug)]
+struct PartialReport {
+    report_path: PathBuf,
+    source: Box<dyn std::error::Error>,
+}
+
+impl std::fmt::Display for PartialReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.source.fmt(f)
+    }
+}
+
+impl std::error::Error for PartialReport {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+/// Attaches the report path to any error raised once the report file exists,
+/// so `main` can delete the partial file.
+fn guard_with<T, E: Into<Box<dyn std::error::Error>>>(
+    report_path: &Path,
+    result: Result<T, E>,
+) -> Result<T, Box<dyn std::error::Error>> {
+    result.map_err(|error| {
+        Box::new(PartialReport {
+            report_path: report_path.to_path_buf(),
+            source: error.into(),
+        }) as Box<dyn std::error::Error>
+    })
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -171,11 +221,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .build(patterns)?;
 
     let (report_path, report_file) = create_report_file(&working_dir)?;
-    fs::create_dir_all(&output_dir)?;
+    guard_with(&report_path, fs::create_dir_all(&output_dir))?;
     let mut report = csv::WriterBuilder::new()
         .delimiter(b';')
         .from_writer(BufWriter::with_capacity(IO_BUFFER_CAPACITY, report_file));
-    report.write_record(["reference", "file", "line", "line_number"])?;
+    guard_with(
+        &report_path,
+        report.write_record(["reference", "file", "line", "line_number"]),
+    )?;
 
     eprintln!(
         "  {} {}  ·  {} reference{} loaded",
@@ -188,30 +241,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut stats = SearchStats::default();
     let mut progress = ProgressReporter::new();
     for entry in std::iter::once(Ok(first_file)).chain(entries) {
-        let entry = entry.map_err(|error| {
-            io::Error::other(format!(
-                "Could not inspect input folder {}: {error}",
-                input_dir.display()
-            ))
-        })?;
+        let entry = guard_with(
+            &report_path,
+            entry.map_err(|error| {
+                io::Error::other(format!(
+                    "Could not inspect input folder {}: {error}",
+                    input_dir.display()
+                ))
+            }),
+        )?;
         if !entry.file_type().is_file() {
             continue;
         }
 
         let path = entry.path();
-        if path == report_path {
+
+        if !is_text_file(path) {
             continue;
         }
 
-        let file_stats = scan_file(
-            path,
-            &input_dir,
-            &output_dir,
-            &stats,
-            &matcher,
-            &references,
-            &mut progress,
-            &mut report,
+        let file_stats = guard_with(
+            &report_path,
+            scan_file(
+                path,
+                &input_dir,
+                &output_dir,
+                &stats,
+                &matcher,
+                &references,
+                &mut progress,
+                &mut report,
+            ),
         )?;
         stats.files_scanned += 1;
         if file_stats.matching_lines > 0 {
@@ -223,10 +283,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         stats.reference_hits += file_stats.reference_hits;
     }
 
-    report.flush()?;
+    guard_with(&report_path, report.flush())?;
+    // Not guarded: the report is complete here, so a failed terminal write
+    // must not delete it.
     progress.finish_line()?;
     print_summary(&stats, started.elapsed(), &report_path);
     Ok(())
+}
+
+/// Skips files that are not text. A NUL byte in the first 8 KB is the
+/// cheapest reliable signal, and it keeps stray images out of the report.
+fn is_text_file(path: &Path) -> bool {
+    const SNIFF_LIMIT: u64 = 8 * 1024;
+    let Ok(file) = File::open(path) else {
+        return true; // Let the reader report a real error with the file name.
+    };
+    let mut buffer = [0_u8; 8 * 1024];
+    let mut reader = io::BufReader::new(file).take(SNIFF_LIMIT);
+    let Ok(read) = reader.read(&mut buffer) else {
+        return true;
+    };
+    !buffer[..read].contains(&0)
 }
 
 fn load_references(path: &Path) -> io::Result<Vec<String>> {
@@ -234,8 +311,15 @@ fn load_references(path: &Path) -> io::Result<Vec<String>> {
     let mut unique = HashSet::new();
     let mut references = Vec::new();
 
-    for line in BufReader::new(file).lines() {
+    for (index, line) in BufReader::new(file).lines().enumerate() {
         let mut line = line?;
+        if index == 0 {
+            // Windows editors save UTF-8 with a byte-order mark; it is not part
+            // of the first reference.
+            if let Some(stripped) = line.strip_prefix('\u{feff}') {
+                line = stripped.to_owned();
+            }
+        }
         if line.ends_with('\r') {
             line.pop();
         }
@@ -257,7 +341,12 @@ fn scan_file(
     progress: &mut ProgressReporter,
     report: &mut csv::Writer<BufWriter<File>>,
 ) -> Result<FileStats, Box<dyn std::error::Error>> {
-    let file = File::open(path)?;
+    let file = File::open(path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Could not read {}: {error}", path.display()),
+        )
+    })?;
     let file_size = file.metadata()?.len();
     let mut input = BufReader::with_capacity(IO_BUFFER_CAPACITY, file);
     let mut line = Vec::with_capacity(64 * 1024);
@@ -296,12 +385,19 @@ fn scan_file(
             let fix_path = fix_path_for(path, output_dir)?;
             fix = Some(BufWriter::with_capacity(
                 IO_BUFFER_CAPACITY,
-                File::create(fix_path)?,
+                File::create(&fix_path).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Could not write {}: {error}", fix_path.display()),
+                    )
+                })?,
             ));
         }
-        fix.as_mut().expect("FIX criado acima").write_all(&line)?;
+        fix.as_mut().expect("FIX file is created above").write_all(&line)?;
 
-        let file_name = path.to_string_lossy();
+        // Relative to the input folder, so the report stays valid when the
+        // folder is moved or shared.
+        let file_name = path.strip_prefix(input_dir).unwrap_or(path).display().to_string();
         let line_without_lf = line.strip_suffix(b"\n").unwrap_or(&line);
         let line_for_report = line_without_lf
             .strip_suffix(b"\r")
@@ -385,25 +481,13 @@ impl ProgressReporter {
         let bar_width = 20;
         let filled = (percent as usize * bar_width / 100).min(bar_width);
         let bar = format!("{}{}", "━".repeat(filled), "·".repeat(bar_width - filled));
-        let files_done = completed.files_scanned + u64::from(file_complete);
-        let bytes_done = completed.bytes_scanned
-            + if file_complete {
-                stats.bytes_scanned
-            } else {
-                0
-            };
-        let lines_done = completed.lines_scanned
-            + if file_complete {
-                stats.lines_scanned
-            } else {
-                0
-            };
-        let hits_done = completed.reference_hits
-            + if file_complete {
-                stats.reference_hits
-            } else {
-                0
-            };
+        let add = |done: u64, current: u64| {
+            done + if file_complete { current } else { 0 }
+        };
+        let files_done = add(completed.files_scanned, 0) + u64::from(file_complete);
+        let bytes_done = add(completed.bytes_scanned, stats.bytes_scanned);
+        let lines_done = add(completed.lines_scanned, stats.lines_scanned);
+        let hits_done = add(completed.reference_hits, stats.reference_hits);
         let message = format!(
             "  {} file{} done · {} · {} lines · {} hits  │  {} {:>3}% {}",
             files_done,
@@ -438,7 +522,7 @@ fn print_summary(stats: &SearchStats, elapsed: Duration, report_path: &Path) {
     eprintln!(
         "\n  {} Search complete in {}\n",
         style.success("✓"),
-        style.strong(&format_duration(elapsed))
+        style.path(&format_duration(elapsed))
     );
     eprintln!("  {:<20} {}", "Files scanned", stats.files_scanned);
     eprintln!(
@@ -524,10 +608,6 @@ impl TerminalStyle {
     }
 
     fn path(&self, value: &str) -> String {
-        self.paint(value, "1")
-    }
-
-    fn strong(&self, value: &str) -> String {
         self.paint(value, "1")
     }
 
