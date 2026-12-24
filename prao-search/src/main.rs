@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
+const IO_BUFFER_CAPACITY: usize = 1024 * 1024;
+
 fn main() {
     let wait_for_enter = io::stdin().is_terminal();
     let result = run();
@@ -172,7 +174,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&output_dir)?;
     let mut report = csv::WriterBuilder::new()
         .delimiter(b';')
-        .from_writer(BufWriter::new(report_file));
+        .from_writer(BufWriter::with_capacity(IO_BUFFER_CAPACITY, report_file));
     report.write_record(["reference", "file", "line", "line_number"])?;
 
     eprintln!(
@@ -257,9 +259,10 @@ fn scan_file(
 ) -> Result<FileStats, Box<dyn std::error::Error>> {
     let file = File::open(path)?;
     let file_size = file.metadata()?.len();
-    let mut input = BufReader::with_capacity(1024 * 1024, file);
+    let mut input = BufReader::with_capacity(IO_BUFFER_CAPACITY, file);
     let mut line = Vec::with_capacity(64 * 1024);
     let mut line_number = 0_u64;
+    let mut matched = Vec::new();
     let mut fix: Option<BufWriter<File>> = None;
     let mut stats = FileStats::default();
 
@@ -267,6 +270,7 @@ fn scan_file(
 
     loop {
         line.clear();
+        matched.clear();
         if input.read_until(b'\n', &mut line)? == 0 {
             break;
         }
@@ -274,10 +278,11 @@ fn scan_file(
         stats.bytes_scanned += line.len() as u64;
         stats.lines_scanned += 1;
 
-        let mut matched: Vec<usize> = matcher
-            .find_overlapping_iter(&line)
-            .map(|found| found.pattern().as_usize())
-            .collect();
+        matched.extend(
+            matcher
+                .find_overlapping_iter(&line)
+                .map(|found| found.pattern().as_usize()),
+        );
         if matched.is_empty() {
             progress.update(path, input_dir, file_size, &stats, completed, false, false)?;
             continue;
@@ -289,7 +294,10 @@ fn scan_file(
 
         if fix.is_none() {
             let fix_path = fix_path_for(path, output_dir)?;
-            fix = Some(BufWriter::new(File::create(fix_path)?));
+            fix = Some(BufWriter::with_capacity(
+                IO_BUFFER_CAPACITY,
+                File::create(fix_path)?,
+            ));
         }
         fix.as_mut().expect("FIX criado acima").write_all(&line)?;
 
@@ -300,7 +308,7 @@ fn scan_file(
             .unwrap_or(line_without_lf);
         let line_text = String::from_utf8_lossy(line_for_report);
         let line_number_text = line_number.to_string();
-        for pattern_id in matched {
+        for &pattern_id in &matched {
             report.write_record([
                 references[pattern_id].as_str(),
                 file_name.as_ref(),
