@@ -3,7 +3,7 @@ use chrono::Local;
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
@@ -256,10 +256,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let path = entry.path();
 
-        if !is_text_file(path) {
-            continue;
-        }
-
         let file_stats = guard_with(
             &report_path,
             scan_file(
@@ -273,6 +269,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 &mut report,
             ),
         )?;
+        let Some(file_stats) = file_stats else {
+            continue; // Skipped as binary.
+        };
         stats.files_scanned += 1;
         if file_stats.matching_lines > 0 {
             stats.files_with_matches += 1;
@@ -289,21 +288,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     progress.finish_line()?;
     print_summary(&stats, started.elapsed(), &report_path);
     Ok(())
-}
-
-/// Skips files that are not text. A NUL byte in the first 8 KB is the
-/// cheapest reliable signal, and it keeps stray images out of the report.
-fn is_text_file(path: &Path) -> bool {
-    const SNIFF_LIMIT: u64 = 8 * 1024;
-    let Ok(file) = File::open(path) else {
-        return true; // Let the reader report a real error with the file name.
-    };
-    let mut buffer = [0_u8; 8 * 1024];
-    let mut reader = io::BufReader::new(file).take(SNIFF_LIMIT);
-    let Ok(read) = reader.read(&mut buffer) else {
-        return true;
-    };
-    !buffer[..read].contains(&0)
 }
 
 fn load_references(path: &Path) -> io::Result<Vec<String>> {
@@ -331,6 +315,8 @@ fn load_references(path: &Path) -> io::Result<Vec<String>> {
     Ok(references)
 }
 
+/// Returns `None` when the file is skipped as binary, so the caller counts
+/// and reports only the files actually scanned.
 fn scan_file(
     path: &Path,
     input_dir: &Path,
@@ -340,15 +326,33 @@ fn scan_file(
     references: &[String],
     progress: &mut ProgressReporter,
     report: &mut csv::Writer<BufWriter<File>>,
-) -> Result<FileStats, Box<dyn std::error::Error>> {
-    let file = File::open(path).map_err(|error| {
+) -> Result<Option<FileStats>, Box<dyn std::error::Error>> {
+    let read_failed = |error: io::Error| {
         io::Error::new(
             error.kind(),
             format!("Could not read {}: {error}", path.display()),
         )
-    })?;
+    };
+    let mut file = File::open(path).map_err(read_failed)?;
     let file_size = file.metadata()?.len();
+
+    // A NUL byte in the first 8 KB is the cheapest reliable "not text" signal,
+    // and sniffing before any output keeps stray images out of the report.
+    const SNIFF_LIMIT: usize = 8 * 1024;
+    let mut head = [0_u8; SNIFF_LIMIT];
+    let sniffed = (&mut file)
+        .take(SNIFF_LIMIT as u64)
+        .read(&mut head)
+        .map_err(read_failed)?;
+    if head[..sniffed].contains(&0) {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(0))?;
+
     let mut input = BufReader::with_capacity(IO_BUFFER_CAPACITY, file);
+    // Relative to the input folder, so the report stays valid when the
+    // folder is moved or shared.
+    let file_name = path.strip_prefix(input_dir).unwrap_or(path).display().to_string();
     let mut line = Vec::with_capacity(64 * 1024);
     let mut line_number = 0_u64;
     let mut matched = Vec::new();
@@ -395,9 +399,6 @@ fn scan_file(
         }
         fix.as_mut().expect("FIX file is created above").write_all(&line)?;
 
-        // Relative to the input folder, so the report stays valid when the
-        // folder is moved or shared.
-        let file_name = path.strip_prefix(input_dir).unwrap_or(path).display().to_string();
         let line_without_lf = line.strip_suffix(b"\n").unwrap_or(&line);
         let line_for_report = line_without_lf
             .strip_suffix(b"\r")
@@ -420,7 +421,7 @@ fn scan_file(
         output.flush()?;
     }
     progress.update(path, input_dir, file_size, &stats, completed, true, true)?;
-    Ok(stats)
+    Ok(Some(stats))
 }
 
 #[derive(Default)]
@@ -468,7 +469,10 @@ impl ProgressReporter {
         file_complete: bool,
         force: bool,
     ) -> io::Result<()> {
-        if !self.enabled || (!force && self.last_update.elapsed() < Duration::from_secs(1)) {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !force && self.last_update.elapsed() < Duration::from_secs(1) {
             return Ok(());
         }
 
